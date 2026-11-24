@@ -173,7 +173,14 @@ class TaskOrchestrator(Node):
         self.declare_parameter('wrist_enable_topic', '/wrist_detection_enable')
         self.declare_parameter('wrist_class', 'red_cube')
         self.declare_parameter('wrist_collect_n', 3)        # 攒几帧取中值
-        self.declare_parameter('wrist_collect_time', 0.5)   # 最多等多久 s
+        # 【N2】对齐窗口 0.5s → 1.5s：实测该姿态下检测只有 ~1Hz（上采样到 2x
+        # 后处理速率掉到 3Hz），0.5s 窗口期望命中 0.4 次，等于抛硬币（实测三连
+        # 0 帧）。1.5s 期望 ~1.5 次，加上 _wrist_seed 的窗口前缓存，才稳。
+        self.declare_parameter('wrist_collect_time', 1.5)   # 对齐窗口 s
+        # 复核窗口短一些：顶面贴片在抓取高度是掠射，测到算加分，测不到不算失败
+        self.declare_parameter('wrist_verify_time', 0.8)
+        # 窗口开启前多少秒内的有效测量可以采用（见 _wrist_seed）
+        self.declare_parameter('wrist_cache_age', 1.0)
         # 测量前先等手臂/TF 稳定：实测"预抓取 完成"回报后图像显示手臂还在上升，
         # 竖直方向的 TF 明显滞后（横向不受影响，见 _apply_wrist_align 的说明）
         self.declare_parameter('wrist_settle', 0.5)
@@ -427,6 +434,8 @@ class TaskOrchestrator(Node):
         self.wrist_class = g('wrist_class').value
         self.wrist_collect_n = int(g('wrist_collect_n').value)
         self.wrist_collect_time = g('wrist_collect_time').value
+        self.wrist_verify_time = g('wrist_verify_time').value
+        self.wrist_cache_age = g('wrist_cache_age').value
         self.wrist_settle = g('wrist_settle').value
         self.wrist_align_max = g('wrist_align_max').value
         self.wrist_verify_tol = g('wrist_verify_tol').value
@@ -534,7 +543,12 @@ class TaskOrchestrator(Node):
         self.wrist_samples = None
         self.wrist_phase = None      # 'align' | 'verify'
         self.wrist_deadline = None
-        self.wrist_offset = None     # 对齐后仍存在的残差 (dx,dy)，供吸附门控用
+        # 本轮实测残差：对齐（界幅后剩余）与复核各一份，吸附门控取最差的那个；
+        # 两个都是 None ⇒ 本轮没有任何证据 ⇒ 不吸附（见 _wrist_gate_ok）。
+        self.wrist_align_resid = None
+        self.wrist_verify_resid = None
+        self.wrist_latest = None     # (xyz, 当时工具位姿, 时刻)：窗口外的有效帧缓存
+        self.wrist_need = 3          # 本窗口要攒几帧
         self.wrist_last = None       # 最近一次腕相机中值 base 系 (x,y,z)
         self.wrist_fail = ''         # 对齐阶段判失败时的原因字符串
         # 测量时夹爪绕 base z 的朝向：腕相机刚性装在夹爪上，joint6 一转相机就
@@ -1069,12 +1083,16 @@ class TaskOrchestrator(Node):
 
     # ========== 腕相机：抓取前的相对对齐与抓取高度的复核 ==========
     def wrist_det_cb(self, msg: ObjectDetection):
-        if self.wrist_phase is None:
-            return
         if msg.class_id != self.wrist_class:
             return
         pb = self._transform_point(msg.pose, 'base_link')
         if pb is None:
+            return
+        # 【N1】不管在不在测量窗口内都记账：实测这一帧正好落在窗口开启前 0.37s
+        # 被丢掉（检测在该姿态只有 ~1Hz，0.5s 窗口经常一帧不中）。记账时连
+        # "当时的工具位姿"一起存，窗口开启时用它判断手臂有没有动过。
+        self.wrist_latest = (pb, self._tool_xyz_now(), self._now())
+        if self.wrist_phase is None:
             return
         if self.wrist_samples is None:
             self.wrist_samples = []
@@ -1082,7 +1100,7 @@ class TaskOrchestrator(Node):
         self.get_logger().info(
             f'腕相机 {self.wrist_phase} 第 {len(self.wrist_samples)} 帧：'
             f'方块在 base 系 ({pb[0]:.3f},{pb[1]:.3f},{pb[2]:.3f})')
-        if (len(self.wrist_samples) >= self.wrist_collect_n
+        if (len(self.wrist_samples) >= self.wrist_need
                 or (self.wrist_deadline is not None
                     and self._now() >= self.wrist_deadline)):
             self._finish_wrist()
@@ -1102,20 +1120,62 @@ class TaskOrchestrator(Node):
         return math.atan2(2.0 * (q.w * q.z + q.x * q.y),
                           1.0 - 2.0 * (q.y * q.y + q.z * q.z))
 
+    def _tool_xyz_now(self):
+        """夹爪原点在当前 base 系的位置；查不到返回 None。"""
+        try:
+            tf = self.tf_buffer.lookup_transform(
+                'base_link', 'gripper_base_link', rclpy.time.Time())
+        except Exception:      # noqa: BLE001
+            return None
+        t = tf.transform.translation
+        return (t.x, t.y, t.z)
+
+    def _wrist_seed(self):
+        """【N1】取用"窗口开启前"收到的有效测量。
+
+        条件：① 不超过 wrist_cache_age 秒；② 那一帧到现在手臂没动过（用工具
+        位姿比对）。检测在该姿态只有 ~1Hz，0.5s 窗口常常一帧不中，而窗口前后
+        往往刚测到过一帧——不用它就等于白瞎。
+        """
+        if self.wrist_latest is None:
+            return None
+        xyz, tool_xyz, stamp = self.wrist_latest
+        age = (self._now() - stamp).nanoseconds / 1e9
+        if age > self.wrist_cache_age:
+            return None
+        now_xyz = self._tool_xyz_now()
+        if tool_xyz is None or now_xyz is None:
+            self.get_logger().warn(
+                f'腕相机有 {age:.2f}s 前的测量，但查不到工具位姿 → 不敢用')
+            return None
+        moved = math.sqrt(sum((now_xyz[i] - tool_xyz[i]) ** 2 for i in range(3)))
+        if moved > 0.02:
+            self.get_logger().warn(
+                f'腕相机 {age:.2f}s 前的测量期间手臂动了 {moved * 1000:.0f}mm → 不采用')
+            return None
+        self.get_logger().info(
+            f'腕相机：采用窗口开启前 {age:.2f}s 的有效测量 '
+            f'({xyz[0]:.3f},{xyz[1]:.3f},{xyz[2]:.3f})（期间手臂未动）')
+        return xyz
+
     def _start_wrist(self, phase):
         """进入一个腕相机测量子阶段。返回 False 表示不测（直接往下走）。"""
         if not self.wrist_enable:
             return False
         self.wrist_phase = phase
         self.wrist_samples = []
+        self.wrist_need = self.wrist_collect_n
         if phase == 'align':
-            # 只有新一轮对齐才清残差。verify 阶段**不能**清：万一复核没测到
-            # 数据（方块被夹爪挡住/出画面），门控仍要拿 align 的残差判是否吸附。
-            # 实测事故：align 界幅留下 22mm 残差，verify 清了它 ⇒ 门控放行 ⇒
-            # 只有一根手指推着方块，吸附照样"成功"。
-            self.wrist_offset = None
-        self.wrist_deadline = self._now() + rclpy.duration.Duration(
-            seconds=self.wrist_collect_time)
+            # 新一轮对齐：两个残差都清空（门控要分清"这轮有没有证据"）
+            self.wrist_align_resid = None
+            self.wrist_verify_resid = None
+            seed = self._wrist_seed()
+            if seed is not None:
+                self.wrist_samples.append(seed)
+                self.wrist_need = 2      # 已有 1 帧刚测到的，再来 1 帧确认即可
+        secs = (self.wrist_collect_time if phase == 'align'
+                else self.wrist_verify_time)
+        self.wrist_deadline = self._now() + rclpy.duration.Duration(seconds=secs)
         self.stage = 'PICK_ALIGN' if phase == 'align' else 'PICK_VERIFY'
         self._set_wrist_detect(
             True, '对齐中' if phase == 'align' else '复核抓取高度')
@@ -1134,7 +1194,8 @@ class TaskOrchestrator(Node):
         phase, self.wrist_phase = self.wrist_phase, None
         samples, self.wrist_samples = self.wrist_samples, None
         self.wrist_deadline = None
-        self._set_wrist_detect(False, '本次测量结束')
+        # 不在每次测量结束时关检测：关掉就没法继续记账，下一个窗口又会扑空。
+        # 检测在整个抓取段保持开启，夹持判定后由 _begin_tail 统一关闭。
         self.wrist_yaw = self._tool_yaw_now()
         if self.wrist_yaw is not None:
             self.get_logger().info(
@@ -1186,11 +1247,18 @@ class TaskOrchestrator(Node):
         """
         self.wrist_fail = ''
         if got is None:
-            self.wrist_offset = None
-            self.get_logger().warn(
-                f'腕相机没测到 {self.wrist_class}（{self.wrist_collect_time}s 内），'
-                f'按原目标 ({self.pick_tool_x:.3f},{self.pick_tool_y:.3f}) 抓取')
-            return 'grasp'
+            self.wrist_align_resid = None
+            # 【N4】测不到就不降下去。没有实测就只能按估算抓，而估算实测会偏
+            # 30~50mm —— 降下去就是"指尖压在方块顶边"，还会把车体顶偏。
+            # 交给 M15 重试（下一轮很可能就测到了），而不是赌。
+            self.wrist_fail = (
+                f'腕相机在对齐窗口（{self.wrist_collect_time}s）内没测到 '
+                f'{self.wrist_class}，无法确认方块相对夹爪的实际位置'
+                f'（估算只有 3~5cm 精度，盲抓会顶到方块顶边）'
+                f'；若是检测节点没启动，请加 wrist_detector:=true 或 '
+                f'wrist_enable:=false')
+            self.get_logger().warn(f'腕相机对齐没测到方块 → {self.wrist_fail}')
+            return 'fail'
         bx, by = got[0], got[1]
         self.wrist_last = got
         # 【只用 x、y】竖直方向的 TF 实测会滞后（"预抓取 完成"回报后图像显示手臂
@@ -1203,13 +1271,18 @@ class TaskOrchestrator(Node):
                 f'{dz * 1000:+.0f}mm（手臂/TF 竖直滞后，不影响横向对齐，忽略）')
         diff = math.hypot(bx - self.pick_tool_x, by - self.pick_tool_y)
         if diff > self.wrist_align_max:
-            self.wrist_offset = None
+            self.wrist_align_resid = None
             self.get_logger().warn(
                 f'腕相机测到方块 ({bx:.3f},{by:.3f}) 与原目标 '
                 f'({self.pick_tool_x:.3f},{self.pick_tool_y:.3f}) 差 '
                 f'{diff * 1000:.0f}mm > {self.wrist_align_max * 1000:.0f}mm，'
-                f'疑似认错物体 → 保持原目标')
-            return 'grasp'
+                f'疑似认错物体')
+            self.wrist_fail = (
+                f'腕相机测到的方块 ({bx:.3f},{by:.3f}) 与工具目标差 '
+                f'{diff * 1000:.0f}mm，超过可信上限 '
+                f'{self.wrist_align_max * 1000:.0f}mm（可能认错物体/测飞了），'
+                f'不敢盲抓')
+            return 'fail'
 
         # 用这次实测，把"底盘相机/定位把方块估偏了多少"记下来，
         # 好让蠕动微调闭在真实位置上（实测不可信时会提前 return，不会走到这里）
@@ -1260,8 +1333,8 @@ class TaskOrchestrator(Node):
         # 实测位置必须仍落在窗口内，界幅之后的残差留给复核判
         tx = min(max(bx, self.grasp_x_min), self.grasp_reach_x_max)
         ty = min(max(by, -self.grasp_reach_y), self.grasp_reach_y)
-        self.wrist_offset = (bx - tx, by - ty)
-        resid = math.hypot(*self.wrist_offset)
+        self.wrist_align_resid = (bx - tx, by - ty)
+        resid = math.hypot(*self.wrist_align_resid)
         if resid > 1e-4:
             self.get_logger().warn(
                 f'腕相机对齐：目标被安全窗口界幅 '
@@ -1279,17 +1352,21 @@ class TaskOrchestrator(Node):
     def _apply_wrist_verify(self, got):
         """降到抓取高度后复核：方块是否真在两指之间。"""
         if got is None:
-            keep = ('（沿用对齐阶段残差 %.0fmm 作为门控依据）'
-                    % (math.hypot(*self.wrist_offset) * 1000)
-                    if self.wrist_offset is not None else '（无任何残差数据）')
+            self.wrist_verify_resid = None
+            # 【N5】顶面贴片在抓取高度是 68° 掠射，结构上测不到，不能算失败；
+            # 门控改用对齐阶段的残差，两个都没有才拦（见 _wrist_gate_ok）。
+            keep = ('（门控将使用对齐残差 %.0fmm）'
+                    % (math.hypot(*self.wrist_align_resid) * 1000)
+                    if self.wrist_align_resid is not None else '（本轮无任何残差数据）')
             self.get_logger().warn(
-                f'腕相机复核没测到方块（可能已被夹爪挡住）{keep}')
+                f'腕相机复核没测到方块（顶面贴片在抓取高度入射角约 68°，'
+                f'属正常）{keep}')
             return
         bx, by = got[0], got[1]
         self.wrist_last = got
         dx, dy = bx - self.pick_tool_x, by - self.pick_tool_y
         resid = math.hypot(dx, dy)
-        self.wrist_offset = (dx, dy)
+        self.wrist_verify_resid = (dx, dy)
         if resid > self.wrist_verify_tol:
             self.get_logger().warn(
                 f'[腕相机复核] 残差 {resid * 1000:.0f}mm > 容差 '
@@ -1301,19 +1378,31 @@ class TaskOrchestrator(Node):
                 f'{self.wrist_verify_tol * 1000:.0f}mm，方块居中 → 可以吸附')
 
     def _wrist_gate_ok(self):
-        """吸附前门控：复核超差就不吸附（免得"顶上去也算抓到"）。"""
+        """吸附前门控：拿本轮最差的那次实测残差判，没证据就不吸附。
+
+        【N4】旧行为是"没测到就放行"，等于把"两次都瞎了"当成"没问题"——实测
+        事故就是这么来的：两个窗口全 0 帧，方块偏 47mm，右指压着方块顶边，
+        吸附照样报成功。现在没证据一律不吸附，交给 M15 重试。
+        """
         if not (self.attach_enable_gate()):
             return True
-        if self.wrist_offset is None:
-            return True                    # 没测到就不拦（保证主流程能跑）
-        resid = math.hypot(*self.wrist_offset)
+        cand = []
+        for name, r in (('对齐', self.wrist_align_resid),
+                        ('复核', self.wrist_verify_resid)):
+            if r is not None:
+                cand.append((math.hypot(*r), name, r))
+        if not cand:
+            self._fail(
+                '腕相机对齐与复核都没有测到方块 ⇒ 无法确认夹爪夹住了方块，'
+                '不吸附（否则就是"顶在方块上"的假抓取）', 'pick')
+            return False
+        resid, name, r = max(cand, key=lambda c: c[0])
         if resid <= self.wrist_verify_tol:
             return True
         self._fail(
-            f'腕相机残差 {resid * 1000:.0f}mm > '
+            f'腕相机{name}残差 {resid * 1000:.0f}mm > '
             f'{self.wrist_verify_tol * 1000:.0f}mm（误差 '
-            f'({self.wrist_offset[0] * 1000:+.0f},'
-            f'{self.wrist_offset[1] * 1000:+.0f})mm，夹爪没夹到方块中心，'
+            f'({r[0] * 1000:+.0f},{r[1] * 1000:+.0f})mm，夹爪没夹到方块中心，'
             f'继续吸附会变成"顶在方块上/只推着一根手指"的假抓取）', 'pick')
         return False
 
@@ -1323,7 +1412,9 @@ class TaskOrchestrator(Node):
     def _begin_pick(self):
         self.grasp_correct_count = 0        # 本轮抓取的"补进"计数清零
         # 每轮抓取重新做腕相机对齐/复核（M15 重试也会走到这里）
-        self.wrist_offset = None
+        self.wrist_align_resid = None
+        self.wrist_verify_resid = None
+        self.wrist_latest = None
         self.wrist_last = None
         self.wrist_samples = None
         self.wrist_phase = None
@@ -1492,11 +1583,8 @@ class TaskOrchestrator(Node):
                     f'只差 {need * 1000:+.1f} mm（< {self.creep_deadband * 1000:.0f} mm）'
                     f'→ 不再微调，直接按实测位置抓')
                 self.pick_tool_x, self.pick_tool_y = bx, by
-                self.stage = 'PICK'
-                self.ops_category = 'pick'
                 # 先到 pregrasp 张开夹爪 → 腕相机对齐 → 下压 → 复核 → 合拢
-                self._run_ops(self._pick_ops_approach(), TaskStatus.GRASPING,
-                              '已到预抓取位', then=self._start_wrist_align)
+                self._start_approach()
                 return 'done'
             # 失败原因分开报（合在一起会让人以为"微调上限"是罪魁）：
             if abs(step) > self.grasp_correct_max:
@@ -1588,6 +1676,20 @@ class TaskOrchestrator(Node):
         # 兼容旧调用：不再直接拼全序列（现在中间要插两个腕相机阶段）
         return self._pick_ops_tail()
 
+    def _start_approach(self):
+        """进入预抓取。同时打开腕相机**预采集**（N1）。
+
+        实测：对齐窗口开启前 0.37s 刚测到过一帧，窗口里却一帧都没有，而旧代码
+        把窗口外的帧全丢了 ⇒ 那一轮等于没测。现在从接近段就把检测打开，
+        `wrist_det_cb` 持续记账，窗口开启时按"够新 + 手臂没动过"直接取用。
+        """
+        if self.wrist_enable:
+            self._set_wrist_detect(True, '抓取接近段预采集')
+        self.stage = 'PICK'
+        self.ops_category = 'pick'
+        self._run_ops(self._pick_ops_approach(), TaskStatus.GRASPING,
+                      '已到预抓取位', then=self._start_wrist_align)
+
     def _begin_grasp(self):
         """对齐完成 → 下压。"""
         self.stage = 'PICK'          # 必须切回 PICK，否则 timer 的腕相机分支会拦住序列驱动
@@ -1597,6 +1699,9 @@ class TaskOrchestrator(Node):
 
     def _begin_tail(self):
         """复核完成 → 合拢/吸附/抬起/搬运。"""
+        # 测量到此结束：后面的合拢/抬起/搬运都不需要再看，关掉省 CPU
+        if self.wrist_enable:
+            self._set_wrist_detect(False, '夹持判定阶段，不再测量')
         self.stage = 'PICK'
         self.ops_category = 'pick'
         self._run_ops(self._pick_ops_tail(), TaskStatus.PICKED,
@@ -2217,10 +2322,7 @@ class TaskOrchestrator(Node):
                         return          # 已进入微调（蠕动）或已发导航，稍后重新校验
                     if verdict == 'done':
                         return          # 偏差极小，已直接开始抓取序列
-                    self.stage = 'PICK'
-                    self.ops_category = 'pick'
-                    self._run_ops(self._pick_ops_approach(), TaskStatus.GRASPING,
-                                  '已到预抓取位', then=self._start_wrist_align)
+                    self._start_approach()
                 elif nxt == 'PLACE':
                     self.stage = 'PLACE'
                     self.ops_category = 'place'
@@ -2306,7 +2408,9 @@ class TaskOrchestrator(Node):
         self.wrist_samples = None
         self.wrist_phase = None
         self.wrist_deadline = None
-        self.wrist_offset = None
+        self.wrist_align_resid = None
+        self.wrist_verify_resid = None
+        self.wrist_latest = None
         self.wrist_last = None
         self.det_deadline = self._now() + rclpy.duration.Duration(
             seconds=self.detect_timeout)
