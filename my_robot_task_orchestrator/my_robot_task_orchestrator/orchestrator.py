@@ -822,10 +822,14 @@ class TaskOrchestrator(Node):
             try:
                 tf = self.tf_buffer.lookup_transform(target, frame,
                                                     rclpy.time.Time())
+                # 【节流】腕相机预采集阶段每帧都会走到这条回退路径（图像时间戳
+                # 总比 TF 最新数据超前几十 ms），不节流会刷屏（实测一轮 17 条）。
                 self.get_logger().warn(f'{frame}→{target} 用时间戳查询失败'
-                                       f'（{e}），已改用最新 TF')
+                                       f'（{e}），已改用最新 TF',
+                                       throttle_duration_sec=5.0)
             except Exception as e2:  # noqa: BLE001
-                self.get_logger().warn(f'视觉位姿 TF 失败：{frame}→{target}（{e2}）')
+                self.get_logger().warn(f'视觉位姿 TF 失败：{frame}→{target}（{e2}）',
+                                       throttle_duration_sec=5.0)
                 return None
         t = tf.transform.translation
         q = tf.transform.rotation
