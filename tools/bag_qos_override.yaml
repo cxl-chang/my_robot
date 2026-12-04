@@ -1,0 +1,10 @@
+# rosbag2 回放时的 QoS 覆盖（--qos-profile-overrides-path 用）
+#
+# 为什么需要：/tf_static 在实时系统里是 transient_local（锁存），回放时若按
+# 默认 volatile 发出，晚起的消费节点（例如你临时起的检测节点）会收不到，
+# TF 里就缺 base_link→…→wrist_camera_optical 这段静态链。
+/tf_static:
+  reliability: reliable
+  durability: transient_local
+  history: keep_last
+  depth: 100
