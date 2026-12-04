@@ -277,10 +277,12 @@ class TaskOrchestrator(Node):
         # --- M13 放置 ---
         self.declare_parameter('place_standoff', 0.42)   # 机器人在放置点前方多远
         self.declare_parameter('place_approach_z', 0.72)
-        # 下放高度：方块底面 = place_down_z − 0.10。放置台面顶已抬到 0.49
-        # （见 test_world.sdf：台面原来 0.37~0.40，会被机械臂底板顶面 0.42 插进去），
-        # 所以取 0.605 = 0.49 + 0.10 + 15mm 余量。
-        self.declare_parameter('place_down_z', 0.605)
+        # 下放高度：方块底面 = place_down_z − 0.10。放置台面顶 0.49
+        # （见 test_world.sdf：台面原来 0.37~0.40，会被机械臂底板顶面 0.42 插进去）。
+        # 取 0.595 = 0.49 + 0.10 + 5mm 余量：原来留 15mm（0.605），松爪后方块
+        # 要自由落体 15mm，落地弹跳/侧滑会把方块推过台沿（实测出现过边缘掉落）。
+        # 5mm 既够避开台面（不会规划出碰撞），又基本没有落差。
+        self.declare_parameter('place_down_z', 0.595)
         # 【先退后进】放置前先在停车点后方 place_via_dist 米处把朝向转好，再直行
         # 进入停车点 —— 避免在贴着放置台处原地旋转（车体旋转外接半径 0.361m，
         # 而停车点到台子支柱只有 0.36m，原地转必然扫到台子）。

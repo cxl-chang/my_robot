@@ -5,12 +5,12 @@
 # 原来需要手敲 6 条命令，现在 1 条：
 #   ros2 launch my_robot_bringup demo_all.launch.py \
 #     obs_x:=2.2 obs_y:=3.0 obs_yaw:=-0.13 \
-#     task_object_id:=red_cube place_x:=0.3 place_y:=4.5 place_yaw:=0.0
+#     task_object_id:=red_cube place_x:=0.36 place_y:=4.5 place_yaw:=0.0
 #
 # 只起底盘+导航，任务手发（反复调试不同目标点时）：
 #   ros2 launch my_robot_bringup demo_all.launch.py auto_task:=false
 #   ros2 topic pub --once /task_cmd my_robot_interfaces/msg/TaskCommand \
-#     "{object_id: 'red_cube', place_frame_id: 'map', place_x: 0.3, place_y: 4.5, place_yaw: 0.0}"
+#     "{object_id: 'red_cube', place_frame_id: 'map', place_x: 0.36, place_y: 4.5, place_yaw: 0.0}"
 #
 # 复用已在运行的 Gazebo（只重启上层，省去每次重开仿真）：
 #   ros2 launch my_robot_bringup demo_all.launch.py use_gazebo:=false nav_delay:=1.0
@@ -228,7 +228,7 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'place_approach_z', default_value='0.72', description='预放置工具高度'),
         DeclareLaunchArgument(
-            'place_down_z', default_value='0.605',
+            'place_down_z', default_value='0.595',
             description='下放工具高度（= 放置台面 0.40 + 0.095）。'
                         '注意：机械臂"可规划"的最低工具高度约 0.45，'
                         '比它的 IK 可达范围更严，别往低调'),
@@ -319,7 +319,10 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'place_frame_id', default_value='map', description='放置点坐标系'),
         DeclareLaunchArgument(
-            'place_x', default_value='0.3', description='放置点 x'),
+            'place_x', default_value='0.36',
+            description='放置点 x。比台心(0.5)西 0.14m：车停 x=-0.06，落点距台面'
+                        '西沿 13.5cm（原 0.3 时只有 10cm，方块近面余量 7.5cm，'
+                        '实测出现过边缘掉落）'),
         DeclareLaunchArgument(
             'place_y', default_value='4.5', description='放置点 y'),
         DeclareLaunchArgument(

@@ -12,7 +12,7 @@ cd ~/ros2_ws && colcon build --symlink-install && source install/setup.bash
 
 ros2 launch my_robot_bringup demo_all.launch.py \
   obs_x:=2.2 obs_y:=3.0 obs_yaw:=-0.13 \
-  task_object_id:=red_cube place_x:=0.3 place_y:=4.5 place_yaw:=0.0
+  task_object_id:=red_cube place_x:=0.36 place_y:=4.5 place_yaw:=0.0
 ```
 
 这一条命令等价于原来的：
@@ -75,7 +75,7 @@ ros2 launch my_robot_bringup demo_all.launch.py \
 # A. 只起底盘 + 导航 + 感知，任务自己反复手发（调目标点时最常用）
 ros2 launch my_robot_bringup demo_all.launch.py auto_task:=false
 ros2 topic pub --once /task_cmd my_robot_interfaces/msg/TaskCommand \
-  "{object_id: 'red_cube', place_frame_id: 'map', place_x: 0.3, place_y: 4.5, place_yaw: 0.0}"
+  "{object_id: 'red_cube', place_frame_id: 'map', place_x: 0.36, place_y: 4.5, place_yaw: 0.0}"
 ros2 topic echo /task_status
 
 # B. 复用已经在跑的 Gazebo，只重启上层（省去每次重开仿真）
@@ -93,7 +93,7 @@ ros2 launch my_robot_bringup demo_all.launch.py use_arm:=false
 
 # F. 单独只发一次任务（不起其它任何东西）
 ros2 run my_robot_task_orchestrator task_sender --ros-args \
-  -p object_id:=red_cube -p place_x:=0.3 -p place_y:=4.5 -p delay:=0.0
+  -p object_id:=red_cube -p place_x:=0.36 -p place_y:=4.5 -p delay:=0.0
 ```
 
 ## 全部启动参数
@@ -133,12 +133,12 @@ ros2 run my_robot_task_orchestrator task_sender --ros-args \
 | `lift_z` | `0.70` | 抬起工具高度 |
 | `place_standoff` | `0.42` | 机器人在放置点前方多远停车 |
 | `place_approach_z` | `0.65` | 预放置工具高度 |
-| `place_down_z` | `0.605` | 下放工具高度（放置台面顶 0.49；方块底面 = place_down_z−0.10）|
+| `place_down_z` | `0.595` | 下放工具高度（放置台面顶 0.49；方块底面 = place_down_z−0.10 = 0.495，离台面 5mm，避免松爪后自由落体弹跳）|
 | `attach_enabled` | `true` | 是否用 DetachableJoint 吸附 |
 | `use_detachable` | `true` | 是否给夹爪挂 DetachableJoint 插件（需与 `attach_enabled` 一致） |
 | `task_object_id` | `red_cube` | 要抓的物体类别 |
 | `place_frame_id` | `map` | 放置点坐标系 |
-| `place_x` / `place_y` | `0.3` / `4.5` | 放置点坐标。比台心(0.5)西 0.2m：车停在 x=−0.12，机械臂底板前伸只到 0.133m，够不到台面西沿(0.20)，机械臂完全不会蹭台；落点 x 余量 0.10m / y 余量 0.30m |
+| `place_x` / `place_y` | `0.36` / `4.5` | 放置点坐标。比台心(0.5)西 0.14m：车停在 x=−0.06，机械臂底板前伸到 0.193m，仍在台面西沿(0.20)之外；落点距西沿 13.5cm（方块近面余量 13cm）/ y 余量 0.30m。0.367 是底板不钻台面下的极限 |
 | `place_yaw` | `0.0` | 放置点朝向（rad） |
 
 `task_sender` 自身的参数（`repeat`、`period`、`wait_for_subscriber`、
