@@ -75,6 +75,7 @@ def generate_launch_description():
     tool_y = LaunchConfiguration('tool_y')
     object_x = LaunchConfiguration('object_x')
     object_y = LaunchConfiguration('object_y')
+    vision_max_dev = LaunchConfiguration('vision_max_dev')
     grasp_tol = LaunchConfiguration('grasp_tol')
     grasp_compensate_xy = LaunchConfiguration('grasp_compensate_xy')
     grasp_auto = LaunchConfiguration('grasp_auto')
@@ -195,6 +196,11 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'object_y', default_value='3.0',
             description='方块世界 y（map 系）：抓取前用它校验机械臂够不够得到'),
+        DeclareLaunchArgument(
+            'vision_max_dev', default_value='0.15',
+            description='视觉位置与 object_x/object_y 先验允许的偏差(m)。超过就判'
+                        '视觉测歪、重新观测（实测事故：偏 213mm 被采纳后车被带到'
+                        '错位置）。方块位置会变时按需放宽'),
         DeclareLaunchArgument(
             'grasp_tol', default_value='0.03',
             description='抓取点允许偏差 m，超过则判失败（防空抓+假吸附）'),
@@ -438,6 +444,7 @@ def generate_launch_description():
             'tool_y': tool_y,
             'object_x': object_x,
             'object_y': object_y,
+            'vision_max_dev': vision_max_dev,
             'grasp_tol': grasp_tol,
             'grasp_compensate_xy': grasp_compensate_xy,
             'grasp_auto': grasp_auto,

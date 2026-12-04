@@ -159,8 +159,14 @@ class TaskOrchestrator(Node):
         self.declare_parameter('vision_enable', True)
         self.declare_parameter('vision_frame', 'map')
         self.declare_parameter('vision_tf_timeout', 0.2)   # TF 等待上限 s
-        # 视觉位置与参数位置差超过这个值就认为测歪了，退回参数
-        self.declare_parameter('vision_max_dev', 1.0)
+        # 视觉位置与参数先验(object_x/object_y)差超过这个值就判"测歪了"。
+        # 1.0 太松：实测事故 bags/pick_1203_232002 —— 底盘相机把方块 y 测反了，
+        # 与先验差 213mm，因为远小于 1.0 而被采纳，于是抓取点整体偏了 0.2m，
+        # 车停在横向 0.30m 处（蠕动只能前后，永远救不回来），抓取必然失败。
+        # 正常情况（观测点 1m、贴片 34px）实测误差 10~30mm，0.15 已是 5 倍余量。
+        # 注意：若方块位置会变（多色方块/随机摆放），要么把 object_x/object_y
+        # 设准，要么按需放宽这个值——它衡量的是"视觉 vs 先验"，不是"视觉 vs 真值"。
+        self.declare_parameter('vision_max_dev', 0.15)
         # --- 腕相机相对对齐（抓取精度的最后一道） ---
         # 底盘相机离方块 ~0.6m，PnP 残差 + 定位误差合起来约 1~2cm；而夹爪张开
         # 内壁在 ±0.06、方块半个 0.025，横向余量只有 ±0.035m。残差接近上限时
@@ -536,6 +542,8 @@ class TaskOrchestrator(Node):
         # 视觉测得、已换算到 map 系的物体位置（None=本轮还没测到）
         self.obj_map_xy = None
         self.vision_logged = False
+        self.vision_dev = 0.0        # 最近一次"视觉 vs 先验"的偏差（m）
+        self.vision_ok = False       # 最近一次视觉是否被采纳
         self.det_samples = None      # 识别阶段攒样本 [(map_xy, base_xyz)]
         self.det_frame = ''
         self.det_collect_deadline = None
@@ -1033,7 +1041,17 @@ class TaskOrchestrator(Node):
         else:
             self.get_logger().info(
                 f'视觉中值（{len(samples)} 帧）：map ({xy[0]:.3f},{xy[1]:.3f})')
-            self._apply_vision_xy(xy, pb, frame=self.det_frame)
+            if not self._apply_vision_xy(xy, pb, frame=self.det_frame):
+                # 视觉不可信 ⇒ 重新观测（M15 的 detect 重试会重开识别窗口）。
+                # 绝不拿这个值去算抓取点：实测事故里它把抓取点带偏 0.2m。
+                self._fail(
+                    f'视觉位置 ({xy[0]:.3f},{xy[1]:.3f}) 与先验 '
+                    f'({self.object_x:.3f},{self.object_y:.3f}) 差 '
+                    f'{self.vision_dev * 1000:.0f}mm，超过 '
+                    f'{self.vision_max_dev * 1000:.0f}mm ⇒ 疑似测偏'
+                    f'（贴片过小/PnP 解翻转等），本次不采纳，重新观测',
+                    'detect')
+                return
         self._scene_cube_on_detect()
         self._begin_pick()
 
@@ -1045,19 +1063,28 @@ class TaskOrchestrator(Node):
         if xy is None:
             self.get_logger().warn('视觉位姿不可用，抓取几何退回 object_x/object_y')
             return
-        self._apply_vision_xy(xy, self._transform_point(pose_msg, 'base_link'),
-                              frame=pose_msg.header.frame_id)
+        ok = self._apply_vision_xy(xy,
+                                   self._transform_point(pose_msg, 'base_link'),
+                                   frame=pose_msg.header.frame_id)
+        if not ok:
+            self.obj_map_xy = None      # 不可信就当没测到，下游用先验
+            self._fail(
+                f'视觉位置与先验差 {self.vision_dev * 1000:.0f}mm > '
+                f'{self.vision_max_dev * 1000:.0f}mm（疑似测偏，不采纳）', 'detect')
 
     def _apply_vision_xy(self, xy, pb=None, frame=None):
-        """校验并采纳一个已经算好的 map 位置（多帧中值路径也走这里）。"""
+        """校验并采纳一个已经算好的 map 位置；返回 True=采纳，False=不可信。"""
         dev = math.hypot(xy[0] - self.object_x, xy[1] - self.object_y)
+        self.vision_dev = dev
         if dev > self.vision_max_dev:
             self.get_logger().warn(
-                f'视觉位置 ({xy[0]:.3f},{xy[1]:.3f}) 与参数 '
-                f'({self.object_x:.3f},{self.object_y:.3f}) 差 {dev:.2f}m > '
-                f'{self.vision_max_dev:.2f}m，疑似测歪，退回参数')
-            return
+                f'视觉位置 ({xy[0]:.3f},{xy[1]:.3f}) 与参数先验 '
+                f'({self.object_x:.3f},{self.object_y:.3f}) 差 {dev * 1000:.0f}mm > '
+                f'{self.vision_max_dev * 1000:.0f}mm ⇒ 疑似测歪，本轮视觉不采信'
+                f'（不拿它去算抓取点，否则会把车带到错的位置）')
+            return False
         self.obj_map_xy = xy
+        self.vision_ok = True
         self.get_logger().info(
             f'视觉位姿 → map ({xy[0]:.3f},{xy[1]:.3f})'
             f'｜参数 ({self.object_x:.3f},{self.object_y:.3f}) '
@@ -1084,6 +1111,7 @@ class TaskOrchestrator(Node):
                 f'({(belief[0] - tx) * 1000:+.0f},{(belief[1] - ty) * 1000:+.0f})mm '
                 f'{(math.degrees(belief[2] - self.truth_robot[2])):+.1f}°')
         self.vision_logged = True
+        return True
 
     # ========== 腕相机：抓取前的相对对齐与抓取高度的复核 ==========
     def wrist_det_cb(self, msg: ObjectDetection):
@@ -2498,8 +2526,12 @@ class TaskOrchestrator(Node):
         self.det_samples = None
         self.obj_map_xy = None
         self.stage = 'DETECT'
-        self.phase = '识别中'
         self._pub_status(TaskStatus.RUNNING, '重新识别')
+        # 【顺序不能反】_pub_status 会把 self.phase 覆盖成传进去的字符串，
+        # 而 det_cb 的样本准入和识别超时都要求 phase == '识别中'。实测现象：
+        # 视觉被拒后进入重试窗口，phase 变成「重新识别」⇒ 一帧样本都收不进、
+        # 超时也不触发 ⇒ 任务卡死在识别位置不动。
+        self.phase = '识别中'
         self._set_detect(True, '重试：进入识别窗口')
         self._reset_detect()
         self.get_logger().warn('重新进入识别窗口')
